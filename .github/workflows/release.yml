@@ -85,7 +85,7 @@ jobs:
             target: ""
           - platform: macos-aarch64
             os: macos-15
-            args: "--target aarch64-apple-darwin"
+            args: "--target aarch64-apple-darwin --bundles dmg"
             target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.os }}
@@ -183,7 +183,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          notes=$(git tag -l --format='%(contents)' "v${VERSION}")
+          git fetch origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}" --force
+          notes=$(git for-each-ref --format='%(contents)' "refs/tags/v${VERSION}")
           if [[ -n "${notes// }" ]]; then
             gh release edit "v${VERSION}" --notes "${notes}" --draft=false --latest
           else
