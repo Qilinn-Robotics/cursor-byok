@@ -44,6 +44,9 @@ pub fn run_ready(
         routed_model_display_name: Some(display_name.to_owned()),
         prompt_model_metadata: Some(metadata),
         accepts_aborted_finish: true,
+        // Without heartbeats the client's BidiAppend pump closes after 10 idle minutes (e.g. while
+        // a long subagent or shell command runs), and the next model call can no longer be sent.
+        accepts_client_heartbeat: true,
         ..Default::default()
     })
 }
@@ -180,6 +183,7 @@ mod tests {
             Some(pb::run_inference_flag_value::Value::BoolValue(true))
         );
         assert_eq!(ready.resolved_model.unwrap().model_id, "byok-model");
+        assert!(ready.accepts_client_heartbeat);
     }
 
     #[test]

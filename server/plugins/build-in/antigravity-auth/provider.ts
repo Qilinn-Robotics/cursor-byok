@@ -9,11 +9,13 @@ import type {
 } from "cursor-byok:provider";
 import type { JsonValue, PluginContext } from "cursor-byok:plugin";
 import { HttpError } from "cursor-byok:protocol/openai-chat";
+import type { ModelSnapshot } from "cursor-byok:model";
 import {
   ANTIGRAVITY_CLIENT_HEADERS,
   ANTIGRAVITY_ENDPOINTS,
   ANTIGRAVITY_USER_AGENT,
   antigravityModels,
+  effortModelMap,
 } from "./models.ts";
 import {
   type AccountData,
@@ -63,12 +65,41 @@ async function readBody(lines: AsyncIterable<string>): Promise<string> {
   return collected.join("\n");
 }
 
-function resolveAntigravityModel(modelId: string): string {
-  const raw = modelId.trim();
+const EFFORT_FALLBACK_CHAINS: Record<string, readonly string[]> = {
+  max: ["max", "xhigh", "high", "medium", "low"],
+  xhigh: ["xhigh", "high", "medium", "low"],
+  high: ["high", "xhigh", "medium", "low"],
+  medium: ["medium", "high", "low", "xhigh"],
+  low: ["low", "medium", "high", "xhigh"],
+};
+
+const DEFAULT_EFFORT_ORDER = ["high", "medium", "low", "xhigh", "max"] as const;
+
+export function resolveAntigravityModel(
+  model: ModelSnapshot,
+  reasoning?: { enabled: boolean; effort: string | null },
+): string {
+  const effortModels = effortModelMap(model);
+  if (Object.keys(effortModels).length > 0) {
+    const requested = reasoning?.enabled !== false && reasoning?.effort
+      ? reasoning.effort.trim().toLowerCase()
+      : null;
+    const chain = (requested && EFFORT_FALLBACK_CHAINS[requested]) || DEFAULT_EFFORT_ORDER;
+    for (const candidate of chain) {
+      if (effortModels[candidate]) {
+        return effortModels[candidate];
+      }
+    }
+    const first = Object.values(effortModels)[0];
+    if (first) return first;
+  }
+
+  const raw = model.id.trim();
   const lower = raw.toLowerCase();
 
   // 1. If explicit tier is already specified in the model ID, pass it directly!
   if (
+    lower.startsWith("gemini-4-") ||
     lower.startsWith("gemini-3.8-flash-") ||
     lower.startsWith("gemini-3.7-flash-") ||
     lower.startsWith("gemini-3.6-flash-") ||
@@ -135,33 +166,27 @@ function generateRequestId(): string {
   return `agent/${Date.now()}/${randomHex(8)}`;
 }
 
-// Keys the CloudCode v1internal Schema proto rejects with "Cannot find field"
-const UNSUPPORTED_SCHEMA_KEYS: Record<string, true> = {
-  "$schema": true,
-  "$ref": true,
-  "$defs": true,
-  "$comment": true,
-  "examples": true,
-  "unevaluatedProperties": true,
-  "unevaluatedItems": true,
-  "patternProperties": true,
-  "propertyNames": true,
-  "exclusiveMinimum": true,
-  "exclusiveMaximum": true,
-  "multipleOf": true,
-  "dependencies": true,
-  "dependentSchemas": true,
-  "dependentRequired": true,
-  "deprecated": true,
-  "readOnly": true,
-  "writeOnly": true,
-  "x-mcp-header": true,
-  "const": true,
-  "default": true,
-  "additionalProperties": true,
-  "title": true,
-  "format": true,
-};
+// Allowlist of fields accepted by Google CloudCode v1internal Schema proto.
+const ALLOWED_SCHEMA_KEYS = new Set([
+  "type",
+  "description",
+  "enum",
+  "items",
+  "properties",
+  "required",
+  "nullable",
+  "minimum",
+  "maximum",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minProperties",
+  "maxProperties",
+  "pattern",
+  "anyOf",
+  "propertyOrdering",
+]);
 
 const PROTO_TYPE_MAP: Record<string, string> = {
   string: "STRING",
@@ -172,30 +197,106 @@ const PROTO_TYPE_MAP: Record<string, string> = {
   object: "OBJECT",
 };
 
-function enforceUppercaseTypes(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(enforceUppercaseTypes);
-  if (value === null || typeof value !== "object") return value;
+function sanitizeSchemaNode(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { type: "OBJECT", properties: {} };
+  }
+
+  let source = value as Record<string, unknown>;
+  // Cursor RunInference wraps tool parameters in `{ jsonSchema: { ... } }`.
+  if (
+    source.jsonSchema &&
+    typeof source.jsonSchema === "object" &&
+    !Array.isArray(source.jsonSchema) &&
+    !source.properties &&
+    !source.items &&
+    !source.enum
+  ) {
+    source = source.jsonSchema as Record<string, unknown>;
+  }
+
   const out: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (UNSUPPORTED_SCHEMA_KEYS[key]) continue;
-    if (key === "type" && typeof child === "string") {
-      out[key] = PROTO_TYPE_MAP[child.toLowerCase()] ?? child.toUpperCase();
+  for (const [key, child] of Object.entries(source)) {
+    if (!ALLOWED_SCHEMA_KEYS.has(key) || child === undefined || child === null) continue;
+
+    if (key === "type") {
+      if (typeof child === "string") {
+        const mapped = PROTO_TYPE_MAP[child.toLowerCase()];
+        if (mapped) out.type = mapped;
+      } else if (Array.isArray(child)) {
+        const nonNull = child.find(
+          (item): item is string => typeof item === "string" && item.toLowerCase() !== "null",
+        );
+        if (nonNull) {
+          out.type = PROTO_TYPE_MAP[nonNull.toLowerCase()] ?? nonNull.toUpperCase();
+        }
+        if (child.some((item) => typeof item === "string" && item.toLowerCase() === "null")) {
+          out.nullable = true;
+        }
+      }
+      continue;
+    }
+
+    if (key === "properties" && typeof child === "object" && !Array.isArray(child)) {
+      const props: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(child as Record<string, unknown>)) {
+        props[propName] = sanitizeSchemaNode(propSchema);
+      }
+      out.properties = props;
+      continue;
+    }
+
+    if (key === "items") {
+      out.items = sanitizeSchemaNode(child);
+      continue;
+    }
+
+    if (key === "anyOf" && Array.isArray(child)) {
+      const variants = child.map((item) => sanitizeSchemaNode(item));
+      if (variants.length > 0) out.anyOf = variants;
+      continue;
+    }
+
+    if (key === "enum" && Array.isArray(child)) {
+      out.enum = child.map((item) => String(item));
+      continue;
+    }
+
+    if (key === "required" && Array.isArray(child)) {
+      out.required = child.filter((item): item is string => typeof item === "string");
+      continue;
+    }
+
+    out[key] = child;
+  }
+
+  if (!out.type) {
+    if (out.properties) out.type = "OBJECT";
+    else if (out.items) out.type = "ARRAY";
+    else if (out.enum) out.type = "STRING";
+  }
+
+  if (out.type === "ARRAY" && !out.items) {
+    out.items = { type: "STRING" };
+  }
+
+  if (out.type === "OBJECT" && out.properties && Array.isArray(out.required)) {
+    const defined = out.properties as Record<string, unknown>;
+    const validRequired = (out.required as string[]).filter((name) => name in defined);
+    if (validRequired.length > 0) {
+      out.required = validRequired;
     } else {
-      out[key] = enforceUppercaseTypes(child);
+      delete out.required;
     }
   }
-  if (!out.type && out.properties) {
-    out.type = "OBJECT";
-  }
+
   return out;
 }
 
-function sanitizeSchema(value: unknown): unknown {
-  if (!value || typeof value !== "object") {
-    return { type: "OBJECT", properties: {} };
-  }
-  const clean = enforceUppercaseTypes(value) as Record<string, unknown>;
+export function sanitizeSchema(value: unknown): Record<string, unknown> {
+  const clean = sanitizeSchemaNode(value);
   if (!clean.type) clean.type = "OBJECT";
+  if (clean.type === "OBJECT" && !clean.properties) clean.properties = {};
   return clean;
 }
 
@@ -309,12 +410,11 @@ function convertToCloudCodeContents(
 async function streamCloudCode(
   accessToken: string,
   projectId: string,
-  modelId: string,
   input: ProviderInvokeInput,
   output: ProviderOutput,
   context: PluginContext,
 ): Promise<void> {
-  const actualModel = resolveAntigravityModel(modelId);
+  const actualModel = resolveAntigravityModel(input.model, input.request.reasoning);
   const { contents, systemInstruction } = convertToCloudCodeContents(
     input.request.instructions,
     input.request.messages,
@@ -641,7 +741,7 @@ async function invoke(
   let projectId = data.projectId ?? "bamboo-precept-lgxtn";
 
   try {
-    await streamCloudCode(data.accessToken, projectId, input.model.id, input, output, context);
+    await streamCloudCode(data.accessToken, projectId, input, output, context);
     return patchData
       ? {
         status: "completed",
@@ -662,7 +762,6 @@ async function invoke(
             await streamCloudCode(
               freshData.accessToken,
               freshProj,
-              input.model.id,
               input,
               output,
               context,

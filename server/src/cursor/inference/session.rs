@@ -221,6 +221,18 @@ impl InferenceSession {
             request,
         };
         let mut encoder = translate::StreamEncoder::new(names, model_id);
+        // The client checks the stream's reported invocation id against the one it issued.
+        self.emit(Server::InvocationResponse(pb::RunInferenceInvocationResponse {
+            invocation_id: invoke.invocation_id.clone(),
+            response: Some(pb::InferenceStreamResponse {
+                response: Some(pb::inference_stream_response::Response::InvocationId(
+                    pb::InferenceInvocationIdInfo {
+                        invocation_id: invoke.invocation_id.clone(),
+                    },
+                )),
+                ..Default::default()
+            }),
+        }));
         let mut stream = self.provider.stream(invocation, token.clone());
         loop {
             let event = tokio::select! {
@@ -503,6 +515,10 @@ mod tests {
 
         let messages = server_messages(&frames);
         assert!(matches!(messages[0], Server::RunReady(_)));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            Server::InvocationResponse(pb::RunInferenceInvocationResponse { response: Some(pb::InferenceStreamResponse { response: Some(pb::inference_stream_response::Response::InvocationId(info)), .. }), .. }) if info.invocation_id == "inv-1"
+        )));
         assert!(messages.iter().any(|message| matches!(
             message,
             Server::InvocationResponse(pb::RunInferenceInvocationResponse { response: Some(pb::InferenceStreamResponse { response: Some(pb::inference_stream_response::Response::TextPart(part)), .. }), .. }) if part.text == "hi"
