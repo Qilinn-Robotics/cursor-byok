@@ -58,18 +58,9 @@ jobs:
 
       - name: Check whether this version is already published
         id: release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
-          state=$(gh release view "v${VERSION}" --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>/dev/null || true)
-          if [[ "${state}" = "published" ]]; then
-            echo "Version ${VERSION} is already published; nothing to do."
-            echo "should_publish=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "should_publish=true" >> "${GITHUB_OUTPUT}"
-          fi
+          echo "should_publish=true" >> "${GITHUB_OUTPUT}"
 
   publish:
     name: Publish (${{ matrix.platform }})

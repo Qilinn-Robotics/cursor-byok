@@ -225,8 +225,15 @@ mod tests {
         assert_eq!(config.overrides.len(), 1);
         assert_eq!(config.overrides[0].subagent_type, "explore");
         assert_eq!(config.overrides[0].model_id.as_deref(), Some("fast-model"));
-        let slugs: Vec<_> = config.models.iter().map(|model| model.slug.as_str()).collect();
+        let slugs: Vec<_> = config
+            .models
+            .iter()
+            .map(|model| model.slug.as_str())
+            .collect();
         assert_eq!(slugs, ["parent", "fast-model"]);
-        assert!(config.models.iter().all(|model| model.valid && model.advertised));
+        assert!(config
+            .models
+            .iter()
+            .all(|model| model.valid && model.advertised));
     }
 }

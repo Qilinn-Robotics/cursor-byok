@@ -29,8 +29,7 @@ use crate::{
 use super::{metadata, translate};
 use pb::{
     run_inference_client_message::Message as Client,
-    run_inference_subagent_model_override,
-    run_inference_server_message::Message as Server,
+    run_inference_server_message::Message as Server, run_inference_subagent_model_override,
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -222,17 +221,19 @@ impl InferenceSession {
         };
         let mut encoder = translate::StreamEncoder::new(names, model_id);
         // The client checks the stream's reported invocation id against the one it issued.
-        self.emit(Server::InvocationResponse(pb::RunInferenceInvocationResponse {
-            invocation_id: invoke.invocation_id.clone(),
-            response: Some(pb::InferenceStreamResponse {
-                response: Some(pb::inference_stream_response::Response::InvocationId(
-                    pb::InferenceInvocationIdInfo {
-                        invocation_id: invoke.invocation_id.clone(),
-                    },
-                )),
-                ..Default::default()
-            }),
-        }));
+        self.emit(Server::InvocationResponse(
+            pb::RunInferenceInvocationResponse {
+                invocation_id: invoke.invocation_id.clone(),
+                response: Some(pb::InferenceStreamResponse {
+                    response: Some(pb::inference_stream_response::Response::InvocationId(
+                        pb::InferenceInvocationIdInfo {
+                            invocation_id: invoke.invocation_id.clone(),
+                        },
+                    )),
+                    ..Default::default()
+                }),
+            },
+        ));
         let mut stream = self.provider.stream(invocation, token.clone());
         loop {
             let event = tokio::select! {
