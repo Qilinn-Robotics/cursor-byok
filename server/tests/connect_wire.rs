@@ -18,7 +18,7 @@ use cursor_server::{
     cursor::prompting::{PromptAssets, PromptCompiler},
     cursor::protocol::{
         connect,
-        proto::{agent::v1 as pb, aiserver::v1 as ai},
+        proto::{agent::v1 as pb, aiserver::v1 as ai, inference},
     },
     cursor::transport::TransportRegistry,
     network::NetworkClients,
@@ -137,4 +137,207 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     let text = std::str::from_utf8(&body).unwrap();
     assert!(text.contains("BidiAppend contains no AgentClientMessage"));
     assert!(!text.contains("protobuf decode error"));
+}
+
+#[tokio::test]
+async fn run_inference_advertises_byok_models_missing_from_client_candidates() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let mut input: cursor_server::model::ModelConfigInput =
+        serde_json::from_value(serde_json::json!({
+            "display_name": "Parent",
+            "type": "openai",
+            "base_url": "https://primary.example/v1",
+            "api_key": "test-key",
+            "tooltip_data": "Parent",
+            "model_id": "example-model",
+        }))
+        .unwrap();
+    let parent = store.create_model(&input).await.unwrap();
+    // Same upstream model name, different configured route and Cursor ID.
+    input.base_url = "https://secondary.example/v1".into();
+    input.display_name = "Child".into();
+    let child = store.create_model(&input).await.unwrap();
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let clients = NetworkClients::new(store.clone());
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(fake_provider::FakeProvider::default()),
+        PromptCompiler::new(assets),
+    );
+    let router = cursor::router(registry.clone(), clients).unwrap();
+    let request_id = "byok-model-catalog";
+    let start = inference::RunInferenceClientMessage {
+        message: Some(
+            inference::run_inference_client_message::Message::RunRequest(
+                inference::RunInferenceRunRequest {
+                    conversation_id: uuid::Uuid::new_v4().to_string(),
+                    requested_model: Some(inference::InferenceRequestedModel {
+                        model_id: parent.model_hash.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ),
+    };
+    let wire = ai::BidiAppendRequest {
+        request_id: Some(ai::BidiRequestId {
+            request_id: request_id.into(),
+        }),
+        data_binary: start.encode_to_vec(),
+        ..Default::default()
+    };
+    let response = router
+        .oneshot(
+            Request::post("/aiserver.v1.BidiService/BidiAppend")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(wire.encode_to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = registry.inference(request_id).await.unwrap();
+    let mut output = session.take_output().unwrap();
+    let frame = output.recv().await.unwrap();
+    session.close();
+    let message: inference::RunInferenceServerMessage = fake_cursor::decode_single(&frame).unwrap();
+    let Some(inference::run_inference_server_message::Message::RunReady(ready)) = message.message
+    else {
+        panic!("first frame must contain RunReady");
+    };
+    let config = ready
+        .prompt_model_metadata
+        .unwrap()
+        .subagent_model_config
+        .unwrap();
+    let models = config
+        .models
+        .iter()
+        .filter(|m| m.valid && m.advertised)
+        .map(|m| m.slug.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models,
+        [parent.model_hash.as_str(), child.model_hash.as_str()]
+    );
+}
+
+#[tokio::test]
+async fn run_inference_child_keeps_the_configured_subagent_variant() {
+    use inference::{
+        run_inference_client_message::Message as Client,
+        run_inference_server_message::Message as Server,
+        run_inference_subagent_model_override::Selection,
+        InferenceModelParameterValue as Parameter, InferenceRequestedModel as Model,
+        RunInferenceRunRequest as Run,
+    };
+
+    let (_directory, store) = fixtures::temp_store().await;
+    let input = |name: &str| {
+        serde_json::from_value(serde_json::json!({
+            "display_name": name, "type": "openai", "base_url": "https://example.test/v1",
+            "api_key": "test-key", "tooltip_data": name, "model_id": name,
+        }))
+        .unwrap()
+    };
+    let parent = store.create_model(&input("parent")).await.unwrap();
+    let child = store.create_model(&input("child")).await.unwrap();
+    let assets =
+        PromptAssets::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompt/cursor"))
+            .unwrap();
+    let clients = NetworkClients::new(store.clone());
+    let registry = TransportRegistry::new(
+        store,
+        Arc::new(fake_provider::FakeProvider::default()),
+        PromptCompiler::new(assets),
+    );
+    let router = cursor::router(registry.clone(), clients).unwrap();
+    let parameter = |id: &str, value: &str| Parameter {
+        id: id.into(),
+        value: value.into(),
+    };
+    let append = |id: &str, parent: Option<&str>, run: Run| {
+        let wire = ai::BidiAppendRequest {
+            request_id: Some(ai::BidiRequestId {
+                request_id: id.into(),
+            }),
+            data_binary: inference::RunInferenceClientMessage {
+                message: Some(Client::RunRequest(run)),
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let mut request = Request::post("/aiserver.v1.BidiService/BidiAppend")
+            .header(header::CONTENT_TYPE, "application/proto");
+        if let Some(parent) = parent {
+            request = request
+                .header("x-parent-request-id", parent)
+                .header("x-parent-agent-tool-call-id", "call-1");
+        }
+        router
+            .clone()
+            .oneshot(request.body(Body::from(wire.encode_to_vec())).unwrap())
+    };
+    let configured = Model {
+        model_id: child.model_hash.clone(),
+        parameters: vec![
+            parameter("reasoning_effort", "high"),
+            parameter("fast", "false"),
+        ],
+        ..Default::default()
+    };
+    let response = append(
+        "parent",
+        None,
+        Run {
+            conversation_id: uuid::Uuid::new_v4().to_string(),
+            requested_model: Some(Model {
+                model_id: parent.model_hash,
+                ..Default::default()
+            }),
+            subagent_model_overrides: vec![inference::RunInferenceSubagentModelOverride {
+                subagent_type: "explore".into(),
+                selection: Some(Selection::Model(configured.clone())),
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = append(
+        "child",
+        Some("parent"),
+        Run {
+            conversation_id: uuid::Uuid::new_v4().to_string(),
+            subagent_type_name: Some("explore".into()),
+            requested_model: Some(Model {
+                model_id: child.model_hash,
+                max_mode: true,
+                parameters: vec![parameter("fast", "true"), parameter("context", "256k")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = registry.inference("child").await.unwrap();
+    let frame = session.take_output().unwrap().recv().await.unwrap();
+    registry.shutdown().await;
+    let message: inference::RunInferenceServerMessage = fake_cursor::decode_single(&frame).unwrap();
+    let Some(Server::RunReady(ready)) = message.message else {
+        panic!("expected RunReady");
+    };
+    let mut expected = configured;
+    expected.parameters.insert(0, parameter("context", "256k"));
+    assert_eq!(ready.resolved_model, Some(expected));
 }

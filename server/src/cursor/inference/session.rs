@@ -48,6 +48,7 @@ pub struct InferenceSession {
     request_id: String,
     conversation_id: String,
     model: ModelSpec,
+    subagent_overrides: Vec<pb::RunInferenceSubagentModelOverride>,
     provider: Arc<dyn Provider>,
     output: mpsc::UnboundedSender<Bytes>,
     receiver: Mutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
@@ -62,6 +63,7 @@ impl InferenceSession {
         request_id: &str,
         run: &pb::RunInferenceRunRequest,
         local: LocalModel,
+        byok_model_ids: &[&str],
         provider: Arc<dyn Provider>,
     ) -> Result<Arc<Self>> {
         let requested = run
@@ -76,6 +78,8 @@ impl InferenceSession {
             &requested,
             &local.display_name,
             model.context_window_tokens,
+            &run.selected_subagent_models,
+            byok_model_ids,
             overrides,
         )?;
         let (output, receiver) = mpsc::unbounded_channel();
@@ -83,6 +87,7 @@ impl InferenceSession {
             request_id: request_id.to_owned(),
             conversation_id: run.conversation_id.clone(),
             model,
+            subagent_overrides: run.subagent_model_overrides.clone(),
             provider,
             output,
             receiver: Mutex::new(Some(receiver)),
@@ -106,6 +111,41 @@ impl InferenceSession {
 
     pub fn model_id(&self) -> &str {
         &self.model.model_id
+    }
+
+    /// RunReady can only carry the override's model ID. Recover its full selection
+    /// when Cursor opens the matching child stream, without changing its model route.
+    pub(crate) fn restore_subagent_variant(&self, child: &mut pb::RunInferenceRunRequest) -> bool {
+        let (Some(kind), Some(requested)) = (
+            child.subagent_type_name.as_deref(),
+            child.requested_model.as_mut(),
+        ) else {
+            return false;
+        };
+        let Some(run_inference_subagent_model_override::Selection::Model(configured)) = self
+            .subagent_overrides
+            .iter()
+            .rev()
+            .find(|item| item.subagent_type == kind)
+            .and_then(|item| item.selection.as_ref())
+        else {
+            return false;
+        };
+        if configured.model_id == "default" || configured.model_id != requested.model_id {
+            return false;
+        }
+        let before = requested.clone();
+        requested.max_mode = configured.max_mode;
+        requested.parameters.retain(|parameter| {
+            !configured
+                .parameters
+                .iter()
+                .any(|item| item.id == parameter.id)
+        });
+        requested
+            .parameters
+            .extend(configured.parameters.iter().cloned());
+        *requested != before
     }
 
     /// Hands the server-message stream to the RunInferenceSSE response; only one subscriber exists.
@@ -476,10 +516,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_ready_advertises_selected_subagent_models_without_overrides() {
+        let plugin = "plugin:example/provider/model";
+        let stale_plugin = "plugin:example/provider/disabled-model";
+        let mut run = run_request();
+        run.selected_subagent_models = ["byok", "grok-4.7", "grok-4.7", stale_plugin, ""]
+            .into_iter()
+            .map(|model_id| pb::InferenceRequestedModel {
+                model_id: model_id.into(),
+                ..Default::default()
+            })
+            .collect();
+        let session = InferenceSession::start(
+            "req",
+            &run,
+            local(),
+            &["byok", "other-api-model", plugin],
+            Arc::new(ScriptedProvider),
+        )
+        .unwrap();
+        let mut output = session.take_output().unwrap();
+        let frames = [output.recv().await.unwrap()];
+        session.close();
+
+        let messages = server_messages(&frames);
+        let [Server::RunReady(ready)] = messages.as_slice() else {
+            panic!("expected RunReady as the first frame");
+        };
+        let config = ready
+            .prompt_model_metadata
+            .as_ref()
+            .unwrap()
+            .subagent_model_config
+            .as_ref()
+            .expect("selected models must be exposed even without overrides");
+        assert_eq!(config.force_policy, "none");
+        assert!(config.overrides.is_empty());
+        let slugs: Vec<_> = config
+            .models
+            .iter()
+            .filter(|model| model.advertised && model.valid)
+            .map(|model| model.slug.as_str())
+            .collect();
+        assert_eq!(slugs, ["byok", "other-api-model", plugin, "grok-4.7"]);
+    }
+
+    #[tokio::test]
     async fn serves_run_ready_invocation_and_finish() {
-        let session =
-            InferenceSession::start("req", &run_request(), local(), Arc::new(ScriptedProvider))
-                .unwrap();
+        let session = InferenceSession::start(
+            "req",
+            &run_request(),
+            local(),
+            &[],
+            Arc::new(ScriptedProvider),
+        )
+        .unwrap();
         let mut output = session.take_output().unwrap();
         session
             .append(pb::RunInferenceClientMessage {

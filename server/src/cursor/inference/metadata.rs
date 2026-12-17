@@ -1,7 +1,9 @@
 //! Builds the RunReady configuration that tells Cursor's client-side agent how to prompt a BYOK model.
+use std::collections::HashSet;
+
 use serde_json::Value;
 
-use crate::{cursor::protocol::proto::inference as pb, Result};
+use crate::{cursor::protocol::proto::inference as pb, plugin::ADAPTER_ID_PREFIX, Result};
 
 /// Cursor's own prompt configuration for models it does not classify (`unclassified` in the
 /// agent host's bundled prompt-model table), used verbatim for every BYOK model.
@@ -27,16 +29,23 @@ const FLAG_OVERRIDES: &[(&str, bool)] = &[
 /// compacts against (it summarizes with the same model through this stream). Without it Cursor
 /// falls back to its own default window.
 ///
-/// `overrides` fills in `subagent_model_config.overrides` so the client honors the per-subagent
-/// model choices from the RunRequest (via Cursor's Task tool UI); without them every subagent is
-/// pinned to the parent model.
+/// The BYOK catalog supplies local Task choices even when Cursor omits them from its request.
+/// Cursor's own candidates and per-type overrides still apply.
 pub fn run_ready(
     requested: &pb::InferenceRequestedModel,
     display_name: &str,
     context_window_tokens: Option<u64>,
+    selected_subagent_models: &[pb::InferenceRequestedModel],
+    byok_model_ids: &[&str],
     overrides: Vec<pb::RunInferenceResolvedSubagentModelOverride>,
 ) -> Result<pb::RunInferenceRunReady> {
-    let mut metadata = prompt_model_metadata(display_name, &requested.model_id, overrides)?;
+    let subagents = subagent_config(
+        requested,
+        selected_subagent_models,
+        byok_model_ids,
+        overrides,
+    );
+    let mut metadata = prompt_model_metadata(display_name, subagents)?;
     metadata.agent_token_limit =
         context_window_tokens.map(|tokens| tokens.min(i32::MAX as u64) as i32);
     Ok(pb::RunInferenceRunReady {
@@ -53,8 +62,7 @@ pub fn run_ready(
 
 fn prompt_model_metadata(
     display_name: &str,
-    parent_model_id: &str,
-    overrides: Vec<pb::RunInferenceResolvedSubagentModelOverride>,
+    subagent_model_config: Option<pb::RunInferenceSubagentModelConfig>,
 ) -> Result<pb::RunInferencePromptModelMetadata> {
     let config: Value = serde_json::from_str(UNCLASSIFIED)?;
     let text = |key: &str| config[key].as_str().unwrap_or_default().to_owned();
@@ -74,7 +82,7 @@ fn prompt_model_metadata(
         // The classifier routes through Cursor-hosted models, which BYOK turns cannot reach.
         smart_mode_classifier_mode: Some(false),
         smart_mode_classifier_shadow_mode: Some(false),
-        subagent_model_config: subagent_config(parent_model_id, overrides),
+        subagent_model_config,
         agent_mode_configs: config["agentModeConfigs"]
             .as_array()
             .into_iter()
@@ -110,32 +118,47 @@ fn prompt_model_metadata(
 }
 
 fn subagent_config(
-    parent_model_id: &str,
-    overrides: Vec<pb::RunInferenceResolvedSubagentModelOverride>,
+    parent: &pb::InferenceRequestedModel,
+    selected: &[pb::InferenceRequestedModel],
+    byok_model_ids: &[&str],
+    mut overrides: Vec<pb::RunInferenceResolvedSubagentModelOverride>,
 ) -> Option<pb::RunInferenceSubagentModelConfig> {
-    if overrides.is_empty() {
+    let byok_ids: HashSet<_> = byok_model_ids.iter().copied().collect();
+    // Plugin IDs are local-only: a stale client choice cannot re-enable a hidden model.
+    let is_candidate = |slug: &str| {
+        !slug.is_empty() && (!slug.starts_with(ADAPTER_ID_PREFIX) || byok_ids.contains(slug))
+    };
+    overrides.retain(|item| item.model_id.as_deref().is_none_or(is_candidate));
+    let candidates = selected
+        .iter()
+        .map(|model| model.model_id.as_str())
+        .chain(
+            overrides
+                .iter()
+                .filter_map(|value| value.model_id.as_deref()),
+        )
+        .filter(|slug| is_candidate(slug));
+    let mut seen = HashSet::new();
+    let models = std::iter::once(parent.model_id.as_str())
+        .chain(byok_model_ids.iter().copied())
+        .chain(candidates)
+        .filter(|slug| !slug.is_empty() && seen.insert(*slug))
+        .map(|slug| pb::RunInferenceSubagentModelPolicy {
+            slug: slug.into(),
+            advertised: true,
+            valid: true,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    // Without any other choice or override, keep the client's default parent pin.
+    if models.len() == 1 && overrides.is_empty() {
         return None;
-    }
-    // The client treats any slug missing from `models` as invalid and falls back to the parent,
-    // so every model the user picked (and the parent itself) is advertised as valid here.
-    let mut slugs = vec![parent_model_id.to_owned()];
-    for model_id in overrides.iter().filter_map(|value| value.model_id.as_ref()) {
-        if !slugs.contains(model_id) {
-            slugs.push(model_id.clone());
-        }
     }
     Some(pb::RunInferenceSubagentModelConfig {
         force_policy: "none".into(),
-        parent_requested_model_name: parent_model_id.into(),
-        models: slugs
-            .into_iter()
-            .map(|slug| pb::RunInferenceSubagentModelPolicy {
-                slug,
-                advertised: true,
-                valid: true,
-                ..Default::default()
-            })
-            .collect(),
+        parent_requested_model_name: parent.model_id.clone(),
+        parent_max_mode: parent.max_mode,
+        models,
         overrides,
         ..Default::default()
     })
@@ -166,6 +189,8 @@ mod tests {
             },
             "My Model",
             Some(272_000),
+            &[],
+            &[],
             Vec::new(),
         )
         .unwrap();
@@ -187,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_config_empty_when_no_overrides() {
+    fn subagent_config_absent_without_choices_or_overrides() {
         let ready = run_ready(
             &pb::InferenceRequestedModel {
                 model_id: "parent".into(),
@@ -195,6 +220,8 @@ mod tests {
             },
             "Parent",
             None,
+            &[],
+            &[],
             Vec::new(),
         )
         .unwrap();
@@ -203,14 +230,20 @@ mod tests {
     }
 
     #[test]
-    fn subagent_config_carries_overrides() {
+    fn subagent_config_merges_selected_models_and_overrides() {
         let ready = run_ready(
             &pb::InferenceRequestedModel {
                 model_id: "parent".into(),
+                max_mode: true,
                 ..Default::default()
             },
             "Parent",
             None,
+            &[pb::InferenceRequestedModel {
+                model_id: "selected-model".into(),
+                ..Default::default()
+            }],
+            &["parent", "api-model", "plugin:test/provider/model"],
             vec![pb::RunInferenceResolvedSubagentModelOverride {
                 subagent_type: "explore".into(),
                 kind: "model".into(),
@@ -222,6 +255,7 @@ mod tests {
         let config = metadata.subagent_model_config.unwrap();
         assert_eq!(config.force_policy, "none");
         assert_eq!(config.parent_requested_model_name, "parent");
+        assert!(config.parent_max_mode);
         assert_eq!(config.overrides.len(), 1);
         assert_eq!(config.overrides[0].subagent_type, "explore");
         assert_eq!(config.overrides[0].model_id.as_deref(), Some("fast-model"));
@@ -230,7 +264,16 @@ mod tests {
             .iter()
             .map(|model| model.slug.as_str())
             .collect();
-        assert_eq!(slugs, ["parent", "fast-model"]);
+        assert_eq!(
+            slugs,
+            [
+                "parent",
+                "api-model",
+                "plugin:test/provider/model",
+                "selected-model",
+                "fast-model",
+            ]
+        );
         assert!(config
             .models
             .iter()

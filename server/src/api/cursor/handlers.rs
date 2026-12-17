@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use prost::Message;
 use tower_http::decompression::RequestDecompressionLayer;
 
 use crate::{
@@ -284,7 +285,15 @@ async fn inference_append(
         session.append(prost::Message::decode(payload.as_slice())?)?;
         return Ok(Some(empty_proto_response()));
     }
-    if let Some(run) = inference::decode_start(&payload) {
+    let mut replacement = None;
+    if let Some(mut run) = inference::decode_start(&payload) {
+        if let Some(parent_id) = header_text(&parts.headers, "x-parent-request-id")? {
+            if let Some(session) = registry.inference(parent_id).await {
+                if session.restore_subagent_variant(&mut run) {
+                    replacement = run.requested_model.clone();
+                }
+            }
+        }
         let model_id = run
             .requested_model
             .as_ref()
@@ -297,7 +306,9 @@ async fn inference_append(
                 "routing Cursor RunInference to BYOK provider"
             );
             let provider = registry.conversations().dependencies().provider.clone();
-            let session = InferenceSession::start(request_id, &run, local, provider)?;
+            let catalog = model_catalog::ConfiguredModels::load(registry).await?;
+            let model_ids: Vec<_> = catalog.ids().collect();
+            let session = InferenceSession::start(request_id, &run, local, &model_ids, provider)?;
             registry.insert_inference(request_id, session).await;
             return Ok(Some(empty_proto_response()));
         }
@@ -310,10 +321,36 @@ async fn inference_append(
     } else if !registry.upstream(request_id).await || registry.local(request_id).await.is_some() {
         return Ok(None);
     }
-    let forwarded = Request::from_parts(parts.clone(), Body::from(body.clone()));
-    proxy::forward(Extension(proxy.clone()), forwarded)
-        .await
-        .map(Some)
+    let mut parts = parts.clone();
+    let body = if let Some(model) = replacement {
+        let rewritten = rewrite_child_start(body, request, &payload, &model)?;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        rewritten
+    } else {
+        body.clone()
+    };
+    proxy::forward(
+        Extension(proxy.clone()),
+        Request::from_parts(parts, Body::from(body)),
+    )
+    .await
+    .map(Some)
+}
+
+fn rewrite_child_start(
+    body: &[u8],
+    request: &ai::BidiAppendRequest,
+    payload: &[u8],
+    model: &crate::cursor::protocol::proto::inference::InferenceRequestedModel,
+) -> Result<Bytes> {
+    // RunInferenceClientMessage.run_request (1) → RunInferenceRunRequest.requested_model (3).
+    let payload = connect::replace_wire_field(payload, &[1, 3], &model.encode_to_vec())?;
+    let (tag, payload) = if request.data_binary.is_empty() {
+        (1, hex::encode(payload).into_bytes())
+    } else {
+        (4, payload)
+    };
+    connect::rewrite_unary_field(body, tag, &payload)
 }
 
 /// The BYOK model behind `model_id`, or `None` when Cursor's own backend should serve it.
@@ -515,4 +552,77 @@ fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>
         .map(|value| value.to_str())
         .transpose()
         .map_err(|error| crate::Error::Protocol(format!("invalid {name} header: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cursor::protocol::proto::inference as pb;
+    use pb::run_inference_client_message::Message as Client;
+
+    #[test]
+    fn rewrites_upstream_child_variant_without_losing_other_wire_fields() {
+        let requested = pb::InferenceRequestedModel {
+            model_id: "official-model".into(),
+            parameters: vec![pb::InferenceModelParameterValue {
+                id: "fast".into(),
+                value: "false".into(),
+            }],
+            ..Default::default()
+        };
+        let start = pb::RunInferenceClientMessage {
+            message: Some(Client::RunRequest(pb::RunInferenceRunRequest {
+                conversation_id: uuid::Uuid::new_v4().to_string(),
+                subagent_type_name: Some("explore".into()),
+                requested_model: Some(pb::InferenceRequestedModel {
+                    model_id: requested.model_id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        // Field 28 is known to Cursor but is not in BYOK's local RunRequest schema.
+        let mut payload = Vec::new();
+        let Client::RunRequest(run) = start.message.unwrap() else {
+            unreachable!()
+        };
+        let mut run_wire = run.encode_to_vec();
+        let extra = vec![0xe2, 0x01, 0x03, b'k', b'e', b'y'];
+        run_wire.extend_from_slice(&extra);
+        prost::encoding::bytes::encode(1, &run_wire, &mut payload);
+
+        for binary in [false, true] {
+            let mut append = ai::BidiAppendRequest {
+                append_seqno: 1,
+                ..Default::default()
+            };
+            if binary {
+                append.data_binary = payload.clone();
+            } else {
+                append.data = hex::encode(&payload);
+            }
+            for framed in [false, true] {
+                let body = if framed {
+                    connect::encode_message(&append).unwrap()
+                } else {
+                    Bytes::from(append.encode_to_vec())
+                };
+                let rewritten = rewrite_child_start(&body, &append, &payload, &requested).unwrap();
+                if framed {
+                    assert_eq!(connect::decode_frames(&rewritten).unwrap().len(), 1);
+                }
+                let decoded: ai::BidiAppendRequest = connect::decode_unary(&rewritten).unwrap();
+                assert_eq!(decoded.append_seqno, 1);
+                let payload = if binary {
+                    decoded.data_binary
+                } else {
+                    hex::decode(decoded.data).unwrap()
+                };
+                assert!(payload.ends_with(&extra));
+                let mut expected = run.clone();
+                expected.requested_model = Some(requested.clone());
+                assert_eq!(inference::decode_start(&payload), Some(expected));
+            }
+        }
+    }
 }

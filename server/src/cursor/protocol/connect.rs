@@ -1,6 +1,6 @@
 //! Encodes and decodes Connect protocol frames.
 use bytes::{BufMut, Bytes, BytesMut};
-use prost::Message;
+use prost::{encoding, Message};
 use serde::Serialize;
 
 use crate::{Error, Result};
@@ -101,6 +101,59 @@ pub fn decode_unary<M: Message + Default>(body: &[u8]) -> Result<M> {
         }
     }
     Ok(M::decode(body)?)
+}
+
+pub(crate) fn rewrite_unary_field(body: &[u8], tag: u32, value: &[u8]) -> Result<Bytes> {
+    if body.len() >= 5 {
+        let flags = body[0];
+        let length = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+        if flags & END_STREAM_FLAG == 0 && length == body.len() - 5 {
+            let payload = replace_wire_field(&body[5..], &[tag], value)?;
+            let length = u32::try_from(payload.len()).map_err(|_| {
+                Error::Protocol("rewritten Connect frame exceeds size limit".into())
+            })?;
+            let mut frame = BytesMut::with_capacity(5 + payload.len());
+            frame.put_u8(flags);
+            frame.put_u32(length);
+            frame.extend_from_slice(&payload);
+            return Ok(frame.freeze());
+        }
+    }
+    Ok(Bytes::from(replace_wire_field(body, &[tag], value)?))
+}
+
+/// Rewrites a nested length-delimited protobuf field without decoding unrelated fields.
+/// Cursor can add fields to its messages independently of BYOK's local schema.
+pub(crate) fn replace_wire_field(body: &[u8], path: &[u32], value: &[u8]) -> Result<Vec<u8>> {
+    let Some((&target, rest)) = path.split_first() else {
+        return Ok(value.to_vec());
+    };
+    let mut fields = body;
+    let mut output = Vec::with_capacity(body.len());
+    let mut replaced = false;
+    while !fields.is_empty() {
+        let start = fields;
+        let (tag, wire_type) = encoding::decode_key(&mut fields)?;
+        let data = fields;
+        encoding::skip_field(wire_type, tag, &mut fields, Default::default())?;
+        if tag == target && wire_type == encoding::WireType::LengthDelimited {
+            let mut data = &data[..data.len() - fields.len()];
+            encoding::decode_varint(&mut data)?;
+            let replacement = replace_wire_field(data, rest, value)?;
+            encoding::encode_key(tag, wire_type, &mut output);
+            encoding::encode_varint(replacement.len() as u64, &mut output);
+            output.extend_from_slice(&replacement);
+            replaced = true;
+        } else {
+            output.extend_from_slice(&start[..start.len() - fields.len()]);
+        }
+    }
+    if !replaced {
+        return Err(Error::Protocol(format!(
+            "missing protobuf field {target} while restoring subagent variant"
+        )));
+    }
+    Ok(output)
 }
 
 pub fn decode_frames(mut body: &[u8]) -> Result<Vec<(u8, Bytes)>> {

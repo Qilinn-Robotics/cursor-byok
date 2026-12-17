@@ -246,16 +246,39 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
     contexts
 }
 
+/// The models BYOK actually publishes to Cursor, with the same IDs used for routing.
+pub(crate) struct ConfiguredModels {
+    models: Vec<ModelConfig>,
+    plugin_models: Vec<PluginModelDescriptor>,
+}
+
+impl ConfiguredModels {
+    pub(crate) async fn load(registry: &TransportRegistry) -> Result<Self> {
+        Ok(Self {
+            models: registry.store().models().await?,
+            plugin_models: match registry.plugins() {
+                Some(plugins) => plugins.configured_models().await,
+                None => Vec::new(),
+            },
+        })
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.models
+            .iter()
+            .map(|model| model.model_hash.as_str())
+            .chain(self.plugin_models.iter().map(|model| model.id.as_str()))
+    }
+}
+
 pub async fn available_models(
     State(registry): State<TransportRegistry>,
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = match registry.plugins() {
-        Some(plugins) => plugins.configured_models().await,
-        None => Vec::new(),
-    };
+    let catalog = ConfiguredModels::load(&registry).await?;
+    let models = &catalog.models;
+    let plugin_models = &catalog.plugin_models;
     tracing::info!(
         model_count = models.len(),
         plugin_model_count = plugin_models.len(),
@@ -264,11 +287,7 @@ pub async fn available_models(
     let mut available_models = models.iter().map(available_model).collect::<Vec<_>>();
     available_models.extend(plugin_models.iter().map(available_plugin_model));
     let local = AvailableModelsAddition {
-        model_names: models
-            .iter()
-            .map(|model| model.model_hash.clone())
-            .chain(plugin_models.iter().map(|model| model.id.clone()))
-            .collect(),
+        model_names: catalog.ids().map(str::to_owned).collect(),
         models: available_models,
     }
     .encode_to_vec();
@@ -286,11 +305,9 @@ pub async fn usable_models(
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = match registry.plugins() {
-        Some(plugins) => plugins.configured_models().await,
-        None => Vec::new(),
-    };
+    let catalog = ConfiguredModels::load(&registry).await?;
+    let models = &catalog.models;
+    let plugin_models = &catalog.plugin_models;
     tracing::info!(
         model_count = models.len(),
         plugin_model_count = plugin_models.len(),
@@ -316,39 +333,29 @@ pub async fn usable_models(
 pub async fn default_model_for_cli(
     State(registry): State<TransportRegistry>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = configured_plugin_models(&registry).await;
+    let catalog = ConfiguredModels::load(&registry).await?;
     Ok(local_response(
         agent::GetDefaultModelForCliResponse {
-            model: default_model_details(&models, &plugin_models),
+            model: default_model_details(&catalog.models, &catalog.plugin_models),
         }
         .encode_to_vec(),
     ))
 }
 
 pub async fn default_model(State(registry): State<TransportRegistry>) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = configured_plugin_models(&registry).await;
+    let catalog = ConfiguredModels::load(&registry).await?;
     Ok(local_response(
-        default_model_response(&models, &plugin_models).encode_to_vec(),
+        default_model_response(&catalog.models, &catalog.plugin_models).encode_to_vec(),
     ))
 }
 
 pub async fn default_model_nudge(
     State(registry): State<TransportRegistry>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = configured_plugin_models(&registry).await;
+    let catalog = ConfiguredModels::load(&registry).await?;
     Ok(local_response(
-        default_model_nudge_response(&models, &plugin_models).encode_to_vec(),
+        default_model_nudge_response(&catalog.models, &catalog.plugin_models).encode_to_vec(),
     ))
-}
-
-async fn configured_plugin_models(registry: &TransportRegistry) -> Vec<PluginModelDescriptor> {
-    match registry.plugins() {
-        Some(plugins) => plugins.configured_models().await,
-        None => Vec::new(),
-    }
 }
 
 fn default_model_details(
