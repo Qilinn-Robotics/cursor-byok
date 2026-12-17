@@ -62,33 +62,15 @@ jobs:
         run: |
           echo "should_publish=true" >> "${GITHUB_OUTPUT}"
 
-  publish:
-    name: Publish (${{ matrix.platform }})
+  publish-windows:
+    name: Publish (windows-x86_64)
     needs: prepare
     if: needs.prepare.outputs.should_publish == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-x86_64
-            os: windows-latest
-            args: "--bundles nsis"
-            target: ""
-          - platform: macos-aarch64
-            os: macos-15
-            args: "--target aarch64-apple-darwin --bundles dmg"
-            target: aarch64-apple-darwin
-
-    runs-on: ${{ matrix.os }}
-
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Rust target
-        if: matrix.target != ''
-        run: rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -121,7 +103,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ contains(matrix.platform, 'macos') && '-' || '' }}
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
@@ -130,12 +111,71 @@ jobs:
           releaseDraft: true
           prerelease: false
           uploadUpdaterJson: ${{ needs.prepare.outputs.has_signing_key == 'true' }}
-          args: ${{ matrix.args }}
+          args: --bundles nsis
+
+  publish-macos:
+    name: Publish (macos-aarch64)
+    needs: prepare
+    if: needs.prepare.outputs.should_publish == 'true'
+    continue-on-error: true
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust target
+        run: rustup target add aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Disable updater artifacts when signing key is absent
+        if: needs.prepare.outputs.has_signing_key != 'true'
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = "apps/desktop/src-tauri/tauri.conf.json";
+            const conf = JSON.parse(fs.readFileSync(path, "utf8"));
+            conf.bundle = { ...(conf.bundle || {}), createUpdaterArtifacts: false };
+            fs.writeFileSync(path, JSON.stringify(conf, null, 2) + "\n");
+          '
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: "-"
+        with:
+          projectPath: apps/desktop
+          tagName: v__VERSION__
+          releaseName: Cursor BYOK v__VERSION__
+          releaseBody: ${{ contains(needs.prepare.outputs.version, '-') && 'Beta release. Download the installer for your platform from the assets below.' || 'Download the installer for your platform from the assets below.' }}
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: ${{ needs.prepare.outputs.has_signing_key == 'true' }}
+          args: --target aarch64-apple-darwin --bundles dmg
 
   finalize:
     name: Publish GitHub Release
-    needs: [prepare, publish]
-    if: needs.prepare.outputs.should_publish == 'true' && needs.publish.result == 'success'
+    needs: [prepare, publish-windows, publish-macos]
+    if: >-
+      always() &&
+      needs.prepare.outputs.should_publish == 'true' &&
+      needs.publish-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
